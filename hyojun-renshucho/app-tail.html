@@ -1,0 +1,1915 @@
+
+<script src="https://cdn.jsdelivr.net/npm/marked@12.0.2/marked.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/dompurify/3.1.6/purify.min.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.9.0/highlight.min.js"></script>
+<script>// db（Artifact のデータベース）の読み書きをここにまとめる。
+// コレクション: attempts/{問題ID}・answers/{問題ID}・memos/{メモID}・trailhead/{項目ID}・namingReviews/{問題ID}・scratch/{問題ID か general}
+const Store = (() => {
+  const LIVE_COLLECTIONS = ['attempts', 'memos', 'trailhead', 'namingReviews', 'devPractice'];
+  const HISTORY_LIMIT = 5;
+
+  const state = {
+    status: 'loading', // loading / ready / unavailable
+    stale: false,
+    error: null,
+    attempts: {},
+    memos: {},
+    trailhead: {},
+    namingReviews: {},
+    devPractice: {},
+  };
+  const loaded = {};
+  const listeners = new Set();
+  const queues = new Map();
+  let db = null;
+
+  const emit = () => listeners.forEach((fn) => fn());
+
+  async function init() {
+    db = window.claude && window.claude.use ? await window.claude.use('db').catch(() => null) : null;
+    if (!db) {
+      state.status = 'unavailable';
+      emit();
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (!LIVE_COLLECTIONS.every((name) => loaded[name])) {
+        state.stale = true;
+        emit();
+      }
+    }, 10000);
+    for (const name of LIVE_COLLECTIONS) {
+      db.collection(name).onSnapshot(
+        (snap) => {
+          const map = {};
+          for (const doc of snap.docs) if (doc.exists) map[doc.id] = doc.data();
+          state[name] = map;
+          if (!snap.metadata.fromCache) loaded[name] = true;
+          if (LIVE_COLLECTIONS.every((n) => loaded[n])) {
+            clearTimeout(timer);
+            state.stale = false;
+          }
+          emit();
+        },
+        (err) => {
+          state.error = err.code;
+          emit();
+        },
+      );
+    }
+    state.status = 'ready';
+    emit();
+  }
+
+  // 同じドキュメントへの書き込みは1つずつ順番に行う
+  function enqueue(path, fn) {
+    const previous = queues.get(path) || Promise.resolve();
+    const next = previous.catch(() => {}).then(fn);
+    queues.set(path, next);
+    return next;
+  }
+
+  function write(path, data) {
+    if (!db) return Promise.reject({ code: 'not_granted', message: 'db is not available' });
+    return enqueue(path, () => db.doc(path).set(data));
+  }
+
+  const now = () => new Date().toISOString();
+
+  // ---- 問題の状態 ----
+  function attempt(problemId) {
+    return state.attempts[problemId] || { status: 'none', attemptCount: 0, answerViewed: false, solvedWithoutAnswer: false };
+  }
+
+  function saveAttempt(problemId, patch) {
+    const body = { ...attempt(problemId), ...patch, updatedAt: now() };
+    return write(`attempts/${problemId}`, body);
+  }
+
+  function markTrying(problemId) {
+    if (attempt(problemId).status !== 'none') return Promise.resolve();
+    return saveAttempt(problemId, { status: 'trying' });
+  }
+
+  function markResult(problemId, correct) {
+    const current = attempt(problemId);
+    return saveAttempt(problemId, {
+      status: correct ? 'correct' : 'failed',
+      attemptCount: (current.attemptCount || 0) + 1,
+      solvedWithoutAnswer: correct ? current.solvedWithoutAnswer || !current.answerViewed : current.solvedWithoutAnswer,
+      solvedAt: correct ? current.solvedAt || now() : current.solvedAt || null,
+    });
+  }
+
+  function markAnswerViewed(problemId) {
+    const current = attempt(problemId);
+    if (current.answerViewed) return Promise.resolve();
+    return saveAttempt(problemId, {
+      answerViewed: true,
+      status: current.status === 'correct' ? 'correct' : 'viewed',
+    });
+  }
+
+  // ---- 解答コード ----
+  async function loadAnswer(problemId) {
+    if (!db) return null;
+    const snap = await db.doc(`answers/${problemId}`).get();
+    return snap.exists ? snap.data() : null;
+  }
+
+  async function saveAnswer(problemId, code, previous) {
+    const history = previous && Array.isArray(previous.history) ? previous.history.slice() : [];
+    history.unshift({ code, savedAt: now() });
+    const body = { code, history: history.slice(0, HISTORY_LIMIT), updatedAt: now() };
+    await write(`answers/${problemId}`, body);
+    await markTrying(problemId);
+    return body;
+  }
+
+  // ---- メモ ----
+  function newMemoId() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, '0');
+    return `M-${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+  }
+
+  async function addMemo({ kind, problemId = null, trailheadId = null, skills = [], text }) {
+    const id = newMemoId();
+    const memo = {
+      id,
+      kind,
+      problemId,
+      trailheadId,
+      skills,
+      text,
+      status: 'open',
+      generatedProblemIds: [],
+      createdAt: now(),
+      resolvedAt: null,
+    };
+    await write(`memos/${id}`, memo);
+    if (problemId) await markTrying(problemId);
+    return memo;
+  }
+
+  function updateMemo(id, patch) {
+    const current = state.memos[id];
+    if (!current) return Promise.resolve();
+    return write(`memos/${id}`, { ...current, ...patch });
+  }
+
+  function deleteMemo(id) {
+    if (!db) return Promise.reject({ code: 'not_granted' });
+    return enqueue(`memos/${id}`, () => db.doc(`memos/${id}`).delete());
+  }
+
+  // ---- Trailhead ----
+  function trailheadStatus(id) {
+    return (state.trailhead[id] && state.trailhead[id].status) || '未着手';
+  }
+
+  function setTrailheadStatus(id, status) {
+    const current = state.trailhead[id] || {};
+    return write(`trailhead/${id}`, { ...current, status, updatedAt: now() });
+  }
+
+  // ---- デベロッパー過去問（やった・やってない） ----
+  function devDone(no) {
+    const d = state.devPractice[`q${no}`];
+    return d && d.done ? d : null;
+  }
+
+  function setDevDone(no, done) {
+    return write(`devPractice/q${no}`, { no, done, doneAt: done ? now() : null, updatedAt: now() });
+  }
+
+  // ---- 命名チェック ----
+  function namingReview(problemId) {
+    return state.namingReviews[problemId] || null;
+  }
+
+  function saveNamingReview(problemId, review) {
+    return write(`namingReviews/${problemId}`, { ...review, problemId, checkedAt: now() });
+  }
+
+  // ---- メモ用紙（問題を読みながら書く下書き） ----
+  async function loadScratch(key) {
+    if (!db) return null;
+    const snap = await db.doc(`scratch/${key}`).get();
+    return snap.exists ? snap.data() : null;
+  }
+
+  function saveScratch(key, text) {
+    return write(`scratch/${key}`, { text, updatedAt: now() });
+  }
+
+  // ---- 書き出し ----
+  async function exportAll() {
+    const answers = {};
+    if (db) {
+      const snap = await db.collection('answers').get();
+      for (const doc of snap.docs) if (doc.exists) answers[doc.id] = doc.data();
+    }
+    return {
+      exportedAt: now(),
+      attempts: state.attempts,
+      answers,
+      memos: state.memos,
+      trailhead: state.trailhead,
+      namingReviews: state.namingReviews,
+      devPractice: state.devPractice,
+    };
+  }
+
+  return {
+    state,
+    init,
+    subscribe: (fn) => listeners.add(fn),
+    canWrite: () => !!db,
+    attempt,
+    markResult,
+    markAnswerViewed,
+    loadAnswer,
+    saveAnswer,
+    addMemo,
+    updateMemo,
+    deleteMemo,
+    trailheadStatus,
+    setTrailheadStatus,
+    devDone,
+    setDevDone,
+    namingReview,
+    saveNamingReview,
+    loadScratch,
+    saveScratch,
+    exportAll,
+  };
+})();
+
+// 画面の描画と操作。データの読み書きは Store（store.js）に任せる。
+const CONTENT = JSON.parse(document.getElementById('content').textContent);
+const LEVELS = CONTENT.levels;
+const PROBLEMS = CONTENT.problems;
+const SKILLS = CONTENT.skills;
+const TRAILHEAD = CONTENT.trailhead;
+const LEARNED = CONTENT.learned || [];
+const NAMING = CONTENT.naming || [];
+const NAMING_TIPS = CONTENT.namingTips || '';
+const problemById = new Map(PROBLEMS.map((p) => [p.id, p]));
+const skillById = new Map(SKILLS.map((s) => [s.id, s]));
+const trailheadById = new Map(TRAILHEAD.map((t) => [t.id, t]));
+
+const TYPE_LABELS = {
+  predict: '結果を予想', build: '設定する', fix: '原因を直す', choose: '判断', error: 'エラー解読',
+  plan: '手順を書く', project: '総合', setup: '環境準備',
+};
+const ENV_LABELS = { none: '紙とペン', org: '組織', pc: '組織 + PC のアプリ' };
+const STATUS_LABELS = { none: '未着手', trying: '挑戦中', failed: '解けなかった', viewed: '解答を見た', correct: '正解' };
+const MEMO_LABELS = { open: '未対応', generated: '問題作成済み', resolved: '解決済み' };
+const TH_STATUSES = ['未着手', '挑戦中', '完了'];
+const TH_ROLE_LABELS = { prep: '始める前に', test: '実地テスト', optional: '任意', graduation: '卒業課題' };
+const NAMING_TARGETS = [
+  ['common', '共通'], ['class', 'クラス'], ['method', 'メソッド'], ['variable', '変数'],
+  ['collection', 'コレクション'], ['constant', '定数'], ['test', 'テスト'], ['trigger', 'トリガー'], ['lwc', 'LWC'],
+];
+const NAMING_TARGET_LABELS = Object.fromEntries(NAMING_TARGETS);
+const TH_TYPE_LABELS = { module: 'モジュール', project: 'プロジェクト', superbadge: 'スーパーバッジ' };
+
+const main = document.getElementById('main');
+let route = { name: 'home' };
+let view = null;
+
+// ---------- 小さな道具 ----------
+const esc = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+
+function md(text) {
+  if (!window.marked || !window.DOMPurify) return `<pre class="memo-text">${esc(text)}</pre>`;
+  return DOMPurify.sanitize(marked.parse(text || '', { gfm: true }));
+}
+
+function enhance(root) {
+  root.querySelectorAll('.md table').forEach((table) => {
+    if (table.parentElement.classList.contains('table-wrap')) return;
+    const wrap = document.createElement('div');
+    wrap.className = 'table-wrap';
+    table.replaceWith(wrap);
+    wrap.appendChild(table);
+  });
+  root.querySelectorAll('.md pre > code').forEach((code) => {
+    if (code.dataset.enhanced) return;
+    code.dataset.enhanced = '1';
+    const match = code.className.match(/language-([\w-]+)/);
+    const lang = match ? ({ apex: 'java', js: 'javascript', html: 'xml' }[match[1]] || match[1]) : null;
+    if (window.hljs && lang && hljs.getLanguage(lang)) {
+      code.className = `language-${lang}`;
+      hljs.highlightElement(code);
+    }
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.className = 'copy-btn';
+    button.dataset.action = 'copy-code';
+    button.textContent = 'コピー';
+    code.parentElement.appendChild(button);
+  });
+}
+
+function toast(message) {
+  document.querySelectorAll('.toast').forEach((el) => el.remove());
+  const el = document.createElement('div');
+  el.className = 'toast';
+  el.setAttribute('role', 'status');
+  el.textContent = message;
+  document.body.appendChild(el);
+  setTimeout(() => el.remove(), 2400);
+}
+
+function formatDate(iso, withTime = true) {
+  if (!iso) return '';
+  const options = withTime
+    ? { year: 'numeric', month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }
+    : { year: 'numeric', month: 'numeric', day: 'numeric' };
+  return new Date(iso).toLocaleString('ja-JP', options);
+}
+
+function storage(action, key, value) {
+  try {
+    if (action === 'get') return localStorage.getItem(key);
+    if (action === 'set') localStorage.setItem(key, value);
+    if (action === 'remove') localStorage.removeItem(key);
+  } catch (e) {
+    return null;
+  }
+  return null;
+}
+
+function failMessage(err) {
+  if (err && err.code === 'quota_exceeded') return '保存できる容量がいっぱいです。データを書き出してから古い解答を整理してください。';
+  if (err && err.code === 'not_granted') return 'この画面では保存できません。claude.ai にログインして開いてください。';
+  return '保存できませんでした。少し待ってからもう一度押してください。';
+}
+
+// ---------- 集計 ----------
+const levelOf = (n) => LEVELS.find((l) => l.level === n);
+const isGenerated = (p) => p.source === 'generated' || /^G-/.test(p.id);
+
+function levelEntries(n) {
+  // README の問題一覧の順に並べ、まだ作っていない問題は planned として返す
+  const level = levelOf(n);
+  const entries = level.planned.map((row) => ({ ...row, problem: problemById.get(row.id) || null }));
+  for (const p of PROBLEMS) {
+    if (p.level === n && !isGenerated(p) && !entries.some((e) => e.id === p.id)) entries.push({ id: p.id, title: p.title, type: p.type, problem: p });
+  }
+  return entries;
+}
+
+const generatedFor = (n) => PROBLEMS.filter((p) => isGenerated(p) && p.level === n);
+
+function levelStats(n) {
+  const entries = levelEntries(n);
+  const written = entries.filter((e) => e.problem);
+  const correct = written.filter((e) => Store.attempt(e.id).status === 'correct').length;
+  return { total: entries.length, written: written.length, correct };
+}
+
+function passStatus(n) {
+  const entries = levelEntries(n);
+  const projects = entries.filter((e) => e.type === 'project');
+  const finalProject = projects[projects.length - 1] || null;
+  const attempt = finalProject ? Store.attempt(finalProject.id) : null;
+  const projectOk = !!(finalProject && finalProject.problem && attempt.status === 'correct' && attempt.solvedWithoutAnswer);
+  const thItems = TRAILHEAD.filter((t) => t.level === n && (t.role === 'test' || t.role === 'graduation'));
+  const thDone = thItems.filter((t) => Store.trailheadStatus(t.id) === '完了');
+  return { finalProject, projectOk, thItems, thOk: thDone.length === thItems.length, passed: projectOk && thDone.length === thItems.length };
+}
+
+const currentLevel = () => LEVELS.find((l) => !passStatus(l.level).passed) || LEVELS[LEVELS.length - 1];
+
+function nextProblem(n) {
+  const candidates = [...levelEntries(n).filter((e) => e.problem).map((e) => e.problem), ...generatedFor(n)];
+  return candidates.find((p) => Store.attempt(p.id).status !== 'correct') || null;
+}
+
+const allMemos = () => Object.values(Store.state.memos).sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
+const openMemos = () => allMemos().filter((m) => m.status === 'open');
+
+function memosForProblem(problem) {
+  return allMemos().filter((m) => m.problemId === problem.id || (problem.memo_ids || []).includes(m.id));
+}
+
+// ---------- 共通の部品 ----------
+function statusPill(problemId) {
+  const a = Store.attempt(problemId);
+  const label = a.status === 'correct' && a.solvedWithoutAnswer ? '自力で正解' : STATUS_LABELS[a.status] || '未着手';
+  return `<span class="pill" data-status="${esc(a.status)}">${esc(label)}</span>`;
+}
+
+function stars(n) {
+  const level = Number(n) || 1;
+  return `<span class="stars" aria-label="難しさ ${level}">${'★'.repeat(level)}${'☆'.repeat(Math.max(0, 3 - level))}</span>`;
+}
+
+function skillChips(ids) {
+  return (ids || []).map((id) => {
+    const skill = skillById.get(id);
+    return `<span class="chip" title="${esc(skill ? skill.name : '')}">${esc(id)}</span>`;
+  }).join(' ');
+}
+
+function problemRow(entry) {
+  const p = entry.problem;
+  if (!p) {
+    return `<div class="list-item planned">
+      <span class="id">${esc(entry.id)}</span><span class="title">${esc(entry.title)}</span>
+      <span class="pill" data-status="planned">準備中</span>
+      <span class="meta"><span>${esc(TYPE_LABELS[entry.type] || entry.type)}</span></span>
+    </div>`;
+  }
+  const memoCount = memosForProblem(p).filter((m) => m.status === 'open').length;
+  return `<button type="button" class="list-item" data-action="open-problem" data-id="${esc(p.id)}">
+    <span class="id">${esc(p.id)}</span><span class="title">${esc(p.title)}</span>
+    ${statusPill(p.id)}
+    <span class="meta">
+      <span>${esc(TYPE_LABELS[p.type] || p.type)}</span><span>${stars(p.difficulty)}</span>
+      <span>${esc(p.minutes)}分</span><span>${esc(ENV_LABELS[p.environment] || p.environment)}</span>
+      ${memoCount ? `<span class="pill" data-memo="open">メモ ${memoCount}</span>` : ''}
+    </span>
+  </button>`;
+}
+
+function levelRows() {
+  const current = currentLevel().level;
+  return LEVELS.map((l) => {
+    const s = levelStats(l.level);
+    const pass = passStatus(l.level);
+    const percent = s.total ? Math.round((s.correct / s.total) * 100) : 0;
+    const badge = pass.passed
+      ? '<span class="pill" data-status="correct">合格</span>'
+      : s.written === 0 ? '<span class="pill" data-status="planned">準備中</span>' : '';
+    const stateClass = pass.passed ? ' passed' : l.level === current ? ' current' : '';
+    return `<button type="button" class="list-item level-row${stateClass}" data-action="open-level" data-level="${l.level}">
+      <span class="level-num">Lv${l.level}</span><span class="title">${esc(l.theme)}</span>${badge}
+      <span class="level-progress"><span class="bar thin"><span style="width:${percent}%"></span></span><span>${s.correct} / ${s.total}</span></span>
+    </button>`;
+  }).join('');
+}
+
+// レベルのゴール（goals）と、それを身につける問題（problem.goal に番号が入っている）
+function goalsSection(level, entries) {
+  if (!level.goals || !level.goals.length) return '';
+  const items = level.goals.map((text, index) => {
+    const problems = entries.filter((e) => e.problem && (e.problem.goal || []).includes(index + 1)).map((e) => e.problem);
+    const done = problems.length > 0 && problems.every((p) => Store.attempt(p.id).status === 'correct');
+    const links = problems.map((p) =>
+      `<button type="button" class="btn quiet small" data-action="open-problem" data-id="${esc(p.id)}">${esc(p.id)}</button>`).join(' ');
+    return `<li><span class="check ${done ? 'done' : ''}">${done ? '✓' : index + 1}</span><span><span class="md goal-text">${md(text)}</span>${links ? `<span class="goal-links">${links}</span>` : ''}</span></li>`;
+  }).join('');
+  return `<section class="section"><h2>このレベルのゴール</h2><div class="panel"><p class="small muted">ここに書いたことができれば、このレベルは卒業。問題はすべて、どれかのゴールのためにある。</p><ul class="checklist goals">${items}</ul></div></section>`;
+}
+
+function trailheadItem(t) {
+  const status = Store.trailheadStatus(t.id);
+  const buttons = TH_STATUSES.map((value) =>
+    `<button type="button" data-action="th-status" data-id="${esc(t.id)}" data-value="${value}" aria-pressed="${status === value}">${value}</button>`).join('');
+  return `<div class="th-item">
+    <div class="th-head">
+      <a href="${esc(t.url)}" target="_blank" rel="noopener">${esc(t.title)}</a>
+      <span class="pill${t.role === 'test' || t.role === 'graduation' ? ' weak' : ''}">${esc(TH_ROLE_LABELS[t.role] || t.role)}</span>
+    </div>
+    <div class="row">
+      <span class="segmented" role="group" aria-label="${esc(t.title)} の状態">${buttons}</span>
+      <span class="small muted">${esc(TH_TYPE_LABELS[t.type] || t.type)}</span>
+      <button type="button" class="btn quiet small" data-action="memo-for-th" data-id="${esc(t.id)}">つまずきをメモ</button>
+    </div>
+  </div>`;
+}
+
+// ---------- わからなかったこと ----------
+const learnedFor = (problemId) => LEARNED.filter((q) => q.problem === problemId);
+const learnedRelatedTo = (problemId) => LEARNED.filter((q) => q.problem !== problemId && q.related.includes(problemId));
+
+function learnedLink(q) {
+  return `<button type="button" class="list-item" data-action="open-learned" data-id="${esc(q.id)}">
+    <span class="id">${esc(q.point || q.id)}</span><span class="title">${esc(q.title)}</span>
+    <span class="pill">解説</span>
+  </button>`;
+}
+
+// わからなかったことから作った復習問題（苦手克服問題の learned_ids に Q-XXX がある）
+const reviewsFor = (learnedId) => PROBLEMS.filter((p) => isGenerated(p) && (p.learned_ids || []).includes(learnedId));
+
+function learnedCard(q, open) {
+  const p = problemById.get(q.problem);
+  const reviews = reviewsFor(q.id);
+  const reviewList = reviews.length
+    ? `<div class="list">${reviews.map((r) => problemRow({ problem: r })).join('')}</div>`
+    : '<p class="small muted">まだありません。Claude Code に「わからなかったことから問題を作って」と頼むと作られます。</p>';
+  const related = q.related.filter((id) => problemById.has(id)).map((id) =>
+    `<button type="button" class="btn small" data-action="open-problem" data-id="${esc(id)}">${esc(id)} ${esc(problemById.get(id).title)}</button>`).join('');
+  return `<details class="learned" id="learned-${esc(q.id)}"${open ? ' open' : ''}>
+    <summary>
+      <span class="learned-point">${esc(q.point || '・')}</span>
+      <span class="learned-title">${esc(q.title)}</span>
+      ${reviews.length ? `<span class="pill weak">復習 ${reviews.length}問</span>` : ''}
+      <span class="mono small muted">${esc(q.id)}</span>
+    </summary>
+    <div class="learned-body">
+      <div class="learned-block ask">
+        <div class="learned-label">わからなかったこと</div>
+        <div class="md">${md(q.question)}</div>
+      </div>
+      <div class="learned-block">
+        <div class="learned-label">解説</div>
+        <div class="md">${md(q.explanation)}</div>
+      </div>
+      <div class="row small">
+        <span class="muted">出てきた場所:</span>
+        ${p ? `<button type="button" class="btn small" data-action="open-problem" data-id="${esc(p.id)}">Lv${esc(p.level)} › ${esc(p.id)} ${esc(q.point || '')} ${esc(p.title)}</button>` : esc(q.problem || 'なし')}
+      </div>
+      ${related ? `<div class="row small"><span class="muted">この知識を使う問題:</span> ${related}</div>` : ''}
+      <div class="learned-reviews">
+        <div class="learned-label">復習問題</div>
+        ${reviewList}
+      </div>
+      ${q.skills.length ? `<div class="row">${skillChips(q.skills)}</div>` : ''}
+    </div>
+  </details>`;
+}
+
+// ---------- 命名ルール ----------
+const namingFor = (problemId) => NAMING.filter((r) => r.problems.includes(problemId));
+// 解答のチェックから学んだルール（新しく足したもの、または基本ルールにきっかけの問題が付いたもの）
+const fromAnswers = (r) => r.source === 'review' || r.problems.length > 0;
+const plainText = (text) => String(text || '').replace(/<\/?mark>/g, '').replace(/\n{2,}/g, '\n').trim();
+
+// 保存した解答の名前を、このページから Claude に見てもらう（sample 機能）。結果は db の namingReviews に残す
+const NamingCheck = (() => {
+  let samplePromise = null;
+  const getSample = () => {
+    if (!samplePromise) {
+      samplePromise = window.claude && window.claude.use
+        ? window.claude.use('sample').catch(() => null)
+        : Promise.resolve(null);
+    }
+    return samplePromise;
+  };
+
+  function prompt(problem, code) {
+    const rules = NAMING.map((r) =>
+      `${r.id}（${NAMING_TARGET_LABELS[r.target] || r.target}）${r.title}\n${plainText(r.rule).slice(0, 500)}`).join('\n\n');
+    return `あなたは Salesforce の Apex / LWC のコードレビュアーです。学習者が問題を解いて書いたコードの「名前」だけをレビューしてください。ロジックの正しさは見ません。
+
+# 命名ルール（このプロジェクトのルール）
+${rules}
+
+# 問題 ${problem.id}「${problem.title}」
+${String(problem.question || '').slice(0, 4000)}
+
+# 学習者の解答コード
+\`\`\`apex
+${code.slice(0, 20000)}
+\`\`\`
+
+# やること
+1. 学習者が自分で付けた名前（クラス・メソッド・引数・ローカル変数・ループ変数・定数・テストメソッドなど）を拾う。問題文で指定された名前、Apex の標準クラス・メソッドの名前、Salesforce のオブジェクト名・項目名、確認用に問題文からそのまま写したコードの名前は対象外。同じ名前は1回だけ。最大20個。
+2. それぞれを "good"（このままでよい）か "improve"（もっとよい名前がある）に分ける。好みの差にすぎないものは "good" にする。
+3. "improve" のときは suggestion によりよい名前、reason に理由を日本語で1〜2文。当てはまる命名ルールの ID を ruleIds に入れる（なければ空配列）。"good" のときも、守れているルールがあれば ruleIds に入れ、reason は空文字でよい。
+4. lessons に、"improve" の指摘から今後に生かす学びを最大3つ書く。既存のルールに当てはまるなら ruleId にその ID、どのルールにもない新しい学びなら ruleId を null にし、title を新しいルールとして1行で書く。target は common / class / method / variable / collection / constant / test / trigger / lwc のどれか。text には、学習者が付けた名前とよりよい名前を入れて、何を覚えればよいかを日本語で2文以内で書く。"improve" がなければ lessons は空配列。
+5. summary に全体の感想を日本語で1文。
+
+JSON だけを返す。形:
+{"summary":"…","items":[{"kind":"class|method|parameter|variable|constant|test|other","name":"accountMap","verdict":"good|improve","suggestion":"","reason":"","ruleIds":["N-008"]}],"lessons":[{"ruleId":"N-010","title":"…","target":"collection","text":"…"}]}`;
+  }
+
+  // 受け取った JSON を、表示と保存に使う形に整える（足りない項目は空にする）
+  function normalize(raw) {
+    const ruleIds = new Set(NAMING.map((r) => r.id));
+    const ids = (list) => (Array.isArray(list) ? list.map(String).filter((id) => ruleIds.has(id)) : []);
+    const items = (Array.isArray(raw && raw.items) ? raw.items : []).slice(0, 30).map((it) => ({
+      kind: String(it.kind || 'other'),
+      name: String(it.name || ''),
+      verdict: it.verdict === 'improve' ? 'improve' : 'good',
+      suggestion: String(it.suggestion || ''),
+      reason: String(it.reason || ''),
+      ruleIds: ids(it.ruleIds),
+    })).filter((it) => it.name);
+    const targets = new Set(NAMING_TARGETS.map(([key]) => key));
+    const lessons = (Array.isArray(raw && raw.lessons) ? raw.lessons : []).slice(0, 5).map((l) => ({
+      ruleId: ruleIds.has(String(l.ruleId)) ? String(l.ruleId) : null,
+      title: String(l.title || ''),
+      target: targets.has(l.target) ? l.target : 'common',
+      text: String(l.text || ''),
+    })).filter((l) => l.title || l.text);
+    return { summary: String((raw && raw.summary) || ''), items, lessons };
+  }
+
+  async function run(problem, code, { signal, onProgress } = {}) {
+    const sample = await getSample();
+    if (!sample) throw { code: 'unavailable' };
+    const raw = await sample.json(prompt(problem, code), {
+      signal,
+      onText: () => onProgress && onProgress(),
+    });
+    const review = normalize(raw);
+    return {
+      ...review,
+      code,
+      by: 'page',
+      status: review.lessons.length ? 'open' : 'none',
+      appliedRuleIds: [],
+    };
+  }
+
+  return { run, available: async () => !!(await getSample()) };
+})();
+
+const NAMING_CHECK_ERRORS = {
+  unavailable: 'この表示からは Claude を呼べません。Claude Code で「命名をチェックして」と頼むとチェックできます。',
+  not_granted: 'このページが Claude を使うことが許可されていません。Claude Code で「命名をチェックして」と頼むとチェックできます。',
+  sampling_disabled: 'このアカウントでは、ページから Claude を使えません。Claude Code で「命名をチェックして」と頼んでください。',
+  rate_limited: '利用が混み合っています。少し時間をおいて「もう一度チェック」を押してください。',
+  session_expired: 'claude.ai にログインし直してから、もう一度チェックしてください。',
+  invalid_json: 'チェック結果を読み取れませんでした。「もう一度チェック」を押してください。',
+};
+// 自分で名前を付けるコードを書く問題だけチェックする（出力予測・穴埋め・環境準備などは対象外）
+// この練習帳では命名チェックを使わない
+const NAMING_CHECK_TYPES = new Set();
+const canCheckNaming = (problem) => !!problem && NAMING_CHECK_TYPES.has(problem.type);
+const HIDE_CHECK_CODES = new Set(['unavailable', 'not_granted', 'sampling_disabled', 'not_declared', 'capability_disabled', 'capability_removed']);
+
+// 本文の〔N-007〕を、そのルールを開くボタンにする
+const linkRuleIds = (html) => html.replace(/〔(N-\d{3})〕/g, (all, id) =>
+  NAMING.some((r) => r.id === id) ? ` <button type="button" class="chip" data-action="open-naming" data-id="${id}">${id}</button>` : all);
+
+function namingTipsPanel() {
+  if (!NAMING_TIPS) return '';
+  return `<details class="panel naming-tips" id="naming-tips" open>
+    <summary><h2>命名のコツ</h2><span class="small muted">迷ったらここ</span></summary>
+    <div class="md">${linkRuleIds(md(NAMING_TIPS))}</div>
+  </details>`;
+}
+
+function namingLink(r) {
+  return `<button type="button" class="list-item" data-action="open-naming" data-id="${esc(r.id)}">
+    <span class="id">${esc(r.id)}</span><span class="title">${esc(r.title)}</span>
+    <span class="pill">${esc(NAMING_TARGET_LABELS[r.target] || r.target)}</span>
+  </button>`;
+}
+
+function namingCard(r, open) {
+  const fromReview = fromAnswers(r);
+  const problems = r.problems.filter((id) => problemById.has(id)).map((id) =>
+    `<button type="button" class="btn small" data-action="open-problem" data-id="${esc(id)}">${esc(id)} ${esc(problemById.get(id).title)}</button>`).join('');
+  const block = (label, text, cls = '') => text ? `<div class="learned-block${cls}"><div class="learned-label">${label}</div><div class="md">${md(text)}</div></div>` : '';
+  return `<details class="learned rule" id="naming-${esc(r.id)}"${open ? ' open' : ''}>
+    <summary>
+      <span class="mono small muted">${esc(r.id)}</span>
+      <span class="learned-title">${esc(r.title)}</span>
+      ${fromReview ? `<span class="pill weak">解答から学んだ${r.problems.length ? ` ${r.problems.length}問` : ''}</span>` : ''}
+    </summary>
+    <div class="learned-body">
+      ${block('ルール', r.rule, ' rule-main')}
+      ${block('例', r.examples)}
+      ${block('なぜ', r.why)}
+      ${block('学んだきっかけ', r.learnedFrom, ' ask')}
+      ${problems ? `<div class="row small"><span class="muted">きっかけの問題:</span> ${problems}</div>` : ''}
+      ${block('調べ先', r.refs)}
+    </div>
+  </details>`;
+}
+
+function memoCard(m) {
+  let source = '自由メモ';
+  if (m.problemId) {
+    const p = problemById.get(m.problemId);
+    source = `<button type="button" class="btn quiet small" data-action="open-problem" data-id="${esc(m.problemId)}">${esc(m.problemId)}${p ? ' ' + esc(p.title) : ''}</button>`;
+  } else if (m.trailheadId) {
+    const t = trailheadById.get(m.trailheadId);
+    source = `Trailhead: ${esc(t ? t.title : m.trailheadId)}`;
+  }
+  const generated = (m.generatedProblemIds || []).map((id) => problemById.has(id)
+    ? `<button type="button" class="btn small" data-action="open-problem" data-id="${esc(id)}">${esc(id)} ${esc(problemById.get(id).title)}</button>`
+    : `<span class="chip">${esc(id)}（サイトに反映待ち）</span>`).join(' ');
+  const actions = [];
+  if (m.status !== 'resolved') actions.push(`<button type="button" class="btn small ok" data-action="memo-resolve" data-id="${esc(m.id)}">解決済みにする</button>`);
+  if (m.status === 'resolved') actions.push(`<button type="button" class="btn small" data-action="memo-reopen" data-id="${esc(m.id)}">未対応に戻す</button>`);
+  actions.push(`<button type="button" class="btn quiet small" data-action="memo-delete" data-id="${esc(m.id)}">削除</button>`);
+  return `<div class="memo">
+    <div class="memo-head">
+      <span class="pill" data-memo="${esc(m.status)}">${esc(MEMO_LABELS[m.status] || m.status)}</span>
+      <span class="mono">${esc(m.id)}</span><span>${esc(formatDate(m.createdAt))}</span><span>${source}</span>
+    </div>
+    <div class="memo-text">${esc(m.text)}</div>
+    ${m.skills && m.skills.length ? `<div class="row">${skillChips(m.skills)}</div>` : ''}
+    ${generated ? `<div class="row small"><span class="muted">作った問題:</span> ${generated}</div>` : ''}
+    ${Store.canWrite() ? `<div class="memo-actions">${actions.join('')}</div>` : ''}
+  </div>`;
+}
+
+function skillOptions(selected = '') {
+  const groups = [...new Set(SKILLS.map((s) => s.group))];
+  return groups.map((g) => `<optgroup label="${esc(g)}">${SKILLS.filter((s) => s.group === g)
+    .map((s) => `<option value="${esc(s.id)}"${s.id === selected ? ' selected' : ''}>${esc(s.id)} ${esc(s.name)}</option>`).join('')}</optgroup>`).join('');
+}
+
+// ---------- 画面 ----------
+const views = {};
+
+views.home = {
+  tab: 'home',
+  html() {
+    const level = currentLevel();
+    const stats = levelStats(level.level);
+    const pass = passStatus(level.level);
+    const next = nextProblem(level.level);
+    const percent = stats.total ? Math.round((stats.correct / stats.total) * 100) : 0;
+    const allWritten = PROBLEMS.length;
+    const allCorrect = PROBLEMS.filter((p) => Store.attempt(p.id).status === 'correct').length;
+    const thTargets = TRAILHEAD.filter((t) => t.role === 'test' || t.role === 'graduation');
+    const thDone = thTargets.filter((t) => Store.trailheadStatus(t.id) === '完了').length;
+    const remaining = [];
+    if (!pass.projectOk && pass.finalProject) remaining.push(`総合問題 ${pass.finalProject.id} を自力で正解`);
+    const thLeft = pass.thItems.filter((t) => Store.trailheadStatus(t.id) !== '完了').length;
+    if (thLeft) remaining.push(`Trailhead ${thLeft}件を完了`);
+    return `
+      <section class="hero">
+        <div class="hero-top">
+          <span class="level-badge">Lv${level.level}</span>
+          <div class="stack" style="gap:2px">
+            <div class="eyebrow">いまのレベル</div>
+            <h1>${esc(level.theme)}</h1>
+          </div>
+        </div>
+        <div class="stack">
+          <div class="progress-line">
+            <div class="bar"><span style="width:${percent}%"></span></div>
+            <span class="progress-count">${stats.correct}<span> / ${stats.total}</span></span>
+          </div>
+          ${remaining.length ? `<p class="small muted">合格まで: ${esc(remaining.join('、'))}</p>` : ''}
+        </div>
+        ${next ? `<button type="button" class="next-card" data-action="open-problem" data-id="${esc(next.id)}">
+          <span class="eyebrow">次の問題 ・ ${esc(next.id)}</span>
+          <strong>${esc(next.title)}</strong>
+          <span class="small muted">${esc(TYPE_LABELS[next.type] || next.type)}・${esc(next.minutes)}分・${esc(ENV_LABELS[next.environment] || '')}</span>
+          <span class="go" aria-hidden="true">→</span>
+        </button>` : `<div class="next-card" style="cursor:default"><strong>このレベルの問題はすべて正解しています</strong><span class="small muted">合格条件を確認しましょう。</span></div>`}
+      </section>
+      <div class="stats">
+        <div class="stat" data-kind="ok"><div class="stat-value">${allCorrect}<span class="small muted"> / ${allWritten}</span></div><div class="stat-label">正解した問題</div></div>
+        <div class="stat" data-kind="${openMemos().length ? 'memo' : ''}"><div class="stat-value">${openMemos().length}</div><div class="stat-label">未対応のメモ</div></div>
+        <div class="stat"><div class="stat-value">${thDone}<span class="small muted"> / ${thTargets.length}</span></div><div class="stat-label">Trailhead 完了</div></div>
+      </div>
+      <section class="section">
+        <div class="section-head"><h2>レベル</h2><span class="small muted">合格すると次のレベルが「いまのレベル」になります</span></div>
+        <div class="list">${levelRows()}</div>
+      </section>
+      <section class="section">
+        <h2>データ</h2>
+        <div class="panel">
+          <p class="small">${Store.canWrite() ? '解答・状態・メモは claude.ai に保存され、どの端末から開いても同じ内容が出ます。' : 'この画面では保存できません。claude.ai にログインして開くと保存できます。'}</p>
+          <div class="row">
+            <button type="button" class="btn" data-action="export" ${Store.canWrite() ? '' : 'disabled'}>データを書き出す（JSON）</button>
+            <span class="small muted">問題の更新: ${esc(formatDate(CONTENT.builtAt))}</span>
+          </div>
+        </div>
+      </section>`;
+  },
+};
+
+views.levels = {
+  tab: 'levels',
+  html() {
+    return `
+      <div class="stack"><h1>レベル</h1><p class="muted">Lv1 から順に進みます。各レベルの最後に総合問題と Trailhead の実地テストがあります。</p></div>
+      <div class="list">${levelRows()}</div>`;
+  },
+};
+
+views.level = {
+  tab: 'levels',
+  html() {
+    const level = levelOf(route.level);
+    const entries = levelEntries(level.level);
+    const generated = generatedFor(level.level);
+    const pass = passStatus(level.level);
+    const thItems = TRAILHEAD.filter((t) => t.level === level.level);
+    const stats = levelStats(level.level);
+    return `
+      <div class="crumbs"><button type="button" data-nav="levels">レベル</button><span>›</span><span>Lv${level.level}</span></div>
+      <div class="stack">
+        <div class="eyebrow">LEVEL ${level.level}・正解 ${stats.correct} / ${stats.total}</div>
+        <h1>${esc(level.theme)}</h1>
+        <div class="md">${md(level.goal)}</div>
+      </div>
+      ${goalsSection(level, entries)}
+      ${level.cut ? `<section class="section"><h2>このレベルでやらないこと</h2><div class="md">${md(level.cut)}</div></section>` : ''}
+      ${level.prep ? `<section class="section"><h2>準備</h2><div class="md">${md(level.prep)}</div></section>` : ''}
+      ${level.format ? `<section class="section"><h2>問題の形式</h2><div class="md">${md(level.format)}</div></section>` : ''}
+      <section class="section">
+        <h2>問題</h2>
+        <div class="list">${entries.map(problemRow).join('')}</div>
+      </section>
+      ${generated.length ? `<section class="section"><h2>苦手克服問題</h2><div class="list">${generated.map((p) => problemRow({ id: p.id, problem: p })).join('')}</div></section>` : ''}
+      ${thItems.length ? `<section class="section"><h2>Trailhead</h2><div class="list">${thItems.map(trailheadItem).join('')}</div></section>` : ''}
+      <section class="section">
+        <h2>合格条件</h2>
+        <div class="panel">
+          <ul class="checklist">
+            <li><span class="check ${pass.projectOk ? 'done' : ''}">${pass.projectOk ? '✓' : '○'}</span><span>総合問題 ${esc(pass.finalProject ? pass.finalProject.id : '')} を、解答を見ずに正解する</span></li>
+            ${pass.thItems.map((t) => {
+              const done = Store.trailheadStatus(t.id) === '完了';
+              return `<li><span class="check ${done ? 'done' : ''}">${done ? '✓' : '○'}</span><span>Trailhead: ${esc(t.title)}</span></li>`;
+            }).join('')}
+          </ul>
+          ${pass.passed ? '<p><span class="pill" data-status="correct">合格</span></p>' : ''}
+        </div>
+      </section>`;
+  },
+};
+
+views.problem = {
+  tab: 'levels',
+  revealed: false,
+  confirming: false,
+  answerDoc: null,
+  answerLoaded: false,
+  dirty: false,
+  draftTimer: null,
+
+  get problem() { return problemById.get(route.id); },
+
+  siblings() {
+    const p = this.problem;
+    const list = isGenerated(p)
+      ? PROBLEMS.filter(isGenerated)
+      : levelEntries(p.level).filter((e) => e.problem).map((e) => e.problem);
+    const index = list.findIndex((x) => x.id === p.id);
+    return { prev: list[index - 1] || null, next: list[index + 1] || null };
+  },
+
+  html() {
+    const p = this.problem;
+    this.revealed = false;
+    this.confirming = false;
+    this.answerDoc = null;
+    this.answerLoaded = false;
+    this.dirty = false;
+    this.draftRestored = false;
+    const level = levelOf(p.level);
+    const { prev, next } = this.siblings();
+    const skillSelect = p.skills.length > 1
+      ? `<option value="__all__">この問題のトピックすべて</option>${p.skills.map((id) => `<option value="${esc(id)}">${esc(id)} ${esc(skillById.get(id) ? skillById.get(id).name : '')}</option>`).join('')}`
+      : p.skills.map((id) => `<option value="${esc(id)}">${esc(id)} ${esc(skillById.get(id) ? skillById.get(id).name : '')}</option>`).join('');
+    return `
+      <div class="crumbs">
+        <button type="button" data-nav="levels">レベル</button><span>›</span>
+        <button type="button" data-action="open-level" data-level="${p.level}">Lv${p.level}${level ? ' ' + esc(level.theme) : ''}</button><span>›</span>
+        <span class="mono">${esc(p.id)}</span>
+      </div>
+      <header class="problem-head">
+        <div class="eyebrow">${esc(p.id)}</div>
+        <h1>${esc(p.title)}</h1>
+        <div class="badges">
+          ${isGenerated(p) ? '<span class="pill weak">苦手克服</span>' : ''}
+          <span class="pill badge-type">${esc(TYPE_LABELS[p.type] || p.type)}</span>
+          ${stars(p.difficulty)}
+          <span class="small muted">${esc(p.minutes)}分・${esc(ENV_LABELS[p.environment] || p.environment)}${p.language === 'en' ? '・英語' : ''}</span>
+        </div>
+        <div class="row">${skillChips(p.skills)}</div>
+        ${p.focus ? `<div class="focus-note"><strong>この問題で身につけること</strong><span class="md">${md(p.focus)}</span>${(p.goal || []).length && level && level.goals ? `<span class="small muted">レベルのゴール ${p.goal.map((n) => esc(n)).join('・')}：${p.goal.map((n) => esc((level.goals[n - 1] || '').replace(/`/g, ''))).join(' ／ ')}</span>` : ''}</div>` : ''}
+        ${isGenerated(p) && p.memo_ids.length ? `<div class="generated-note">「わからない」メモ ${p.memo_ids.map(esc).join('、')} から作った問題です。</div>` : ''}
+        ${isGenerated(p) && (p.learned_ids || []).length ? `<div class="generated-note">わからなかったこと ${p.learned_ids.map((id) => {
+          const q = LEARNED.find((x) => x.id === id);
+          return q ? `<button type="button" class="btn quiet small" data-action="open-learned" data-id="${esc(id)}">${esc(id)} ${esc(q.title)}</button>` : esc(id);
+        }).join(' ')} から作った復習問題です。</div>` : ''}
+      </header>
+      <div id="resolve-offer"></div>
+      <article class="md">${md(p.question)}</article>
+
+      <section class="panel" aria-labelledby="answer-title">
+        <h2 id="answer-title">自分の解答</h2>
+        <textarea id="answer-code" class="code-input" spellcheck="false" autocapitalize="off" autocomplete="off"
+          placeholder="予想した答え・設定した内容・つまずいた点などを書いて保存できます"></textarea>
+        <div class="row">
+          <button type="button" class="btn primary" data-action="save-answer">保存</button>
+          <span class="save-state" id="save-state">読み込み中…</span>
+        </div>
+        <div id="answer-history"></div>
+        <div id="naming-check" class="naming-check"></div>
+      </section>
+
+      <section class="panel" aria-labelledby="result-title">
+        <h2 id="result-title">結果</h2>
+        <div id="result-area"></div>
+      </section>
+
+      <section class="section" id="answer-reveal"></section>
+
+      ${(() => {
+        const own = learnedFor(p.id);
+        const related = learnedRelatedTo(p.id);
+        if (!own.length && !related.length) return '';
+        return `<section class="section" aria-labelledby="learned-title">
+          <h2 id="learned-title">この問題のわからなかったこと</h2>
+          ${own.length ? `<div class="list">${own.map(learnedLink).join('')}</div>` : ''}
+          ${related.length ? `<p class="small muted">ほかの問題で出てきた、この問題でも使う知識</p><div class="list">${related.map(learnedLink).join('')}</div>` : ''}
+        </section>`;
+      })()}
+
+      ${(() => {
+        const rules = namingFor(p.id);
+        if (!rules.length) return '';
+        return `<section class="section" aria-labelledby="naming-title">
+          <h2 id="naming-title">この問題で学んだ命名ルール</h2>
+          <div class="list">${rules.map(namingLink).join('')}</div>
+        </section>`;
+      })()}
+
+      <section class="panel" aria-labelledby="memo-title">
+        <h2 id="memo-title">わからないことをメモ</h2>
+        <p class="small muted">つまずいた点を書いておくと、Claude Code で苦手克服問題を作るときに使われます。</p>
+        <div class="field"><label for="memo-text">内容</label>
+          <textarea id="memo-text" class="text-input" placeholder="例: 権限セットで項目の編集を付けたのに、編集できないのはなぜか"></textarea></div>
+        <div class="field"><label for="memo-skill">トピック</label><select id="memo-skill" class="select">${skillSelect || '<option value="">（なし）</option>'}</select></div>
+        <div class="row"><button type="button" class="btn" data-action="add-memo">メモを残す</button></div>
+        <div id="problem-memos"></div>
+      </section>
+
+      <nav class="pager" aria-label="前後の問題">
+        ${prev ? `<button type="button" class="btn" data-action="open-problem" data-id="${esc(prev.id)}">← ${esc(prev.id)}</button>` : '<span></span>'}
+        ${next ? `<button type="button" class="btn" data-action="open-problem" data-id="${esc(next.id)}">${esc(next.id)} →</button>` : '<span></span>'}
+      </nav>`;
+  },
+
+  mount() {
+    const textarea = document.getElementById('answer-code');
+    textarea.addEventListener('input', () => {
+      this.dirty = true;
+      this.updateSaveState();
+      clearTimeout(this.draftTimer);
+      this.draftTimer = setTimeout(() => storage('set', `draft:${route.id}`, textarea.value), 500);
+    });
+    textarea.addEventListener('keydown', (event) => {
+      if (event.key !== 'Tab' || event.shiftKey) return;
+      event.preventDefault();
+      const { selectionStart: start, selectionEnd: end, value } = textarea;
+      textarea.value = value.slice(0, start) + '    ' + value.slice(end);
+      textarea.selectionStart = textarea.selectionEnd = start + 4;
+      textarea.dispatchEvent(new Event('input'));
+    });
+    this.refresh();
+  },
+
+  refresh() {
+    const p = this.problem;
+    if (!this.answerLoaded && Store.state.status !== 'loading') this.loadAnswer();
+    this.updateSaveState();
+    this.renderResult();
+    this.renderReveal();
+    this.renderMemos();
+    this.renderResolveOffer();
+    this.renderNamingCheck();
+    document.querySelector('[data-action="save-answer"]').disabled = !Store.canWrite();
+    document.querySelector('[data-action="add-memo"]').disabled = !Store.canWrite();
+    return p;
+  },
+
+  async loadAnswer() {
+    this.answerLoaded = true;
+    const problemId = route.id;
+    const draft = storage('get', `draft:${problemId}`);
+    let doc = null;
+    try {
+      doc = Store.canWrite() ? await Store.loadAnswer(problemId) : null;
+    } catch (e) {
+      doc = null;
+    }
+    // 読み込み中に別の問題へ移っていたら何もしない
+    const textarea = document.getElementById('answer-code');
+    if (route.name !== 'problem' || route.id !== problemId || !textarea) return;
+    this.answerDoc = doc;
+    if (this.dirty) return;
+    const saved = this.answerDoc ? this.answerDoc.code : '';
+    if (draft !== null && draft !== saved) {
+      textarea.value = draft;
+      this.dirty = true;
+      this.draftRestored = true;
+    } else {
+      textarea.value = saved;
+    }
+    this.updateSaveState();
+    this.renderHistory();
+  },
+
+  updateSaveState() {
+    const el = document.getElementById('save-state');
+    if (!el) return;
+    el.classList.toggle('dirty', this.dirty);
+    if (!Store.canWrite() && Store.state.status !== 'loading') el.textContent = 'この画面では保存できません';
+    else if (this.dirty) el.textContent = this.draftRestored ? '前回の保存していない下書きを表示しています' : '保存していない変更があります';
+    else if (this.answerDoc) el.textContent = `保存済み: ${formatDate(this.answerDoc.updatedAt)}`;
+    else if (this.answerLoaded) el.textContent = 'まだ保存していません';
+  },
+
+  // 命名チェック：保存すると自動で動く。結果は db に残るので、次に開いたときも出る
+  naming: { problemId: null, running: false, ctl: null, error: null, hidden: false },
+
+  async checkNaming(code) {
+    const p = this.problem;
+    const n = this.naming;
+    if (n.running || !code.trim() || !canCheckNaming(p)) return;
+    n.problemId = p.id;
+    n.running = true;
+    n.error = null;
+    n.ctl = new AbortController();
+    this.renderNamingCheck();
+    try {
+      const review = await NamingCheck.run(p, code, { signal: n.ctl.signal });
+      await Store.saveNamingReview(p.id, review);
+    } catch (e) {
+      const errorCode = (e && e.code) || 'upstream_error';
+      if (errorCode !== 'cancelled') n.error = errorCode;
+      if (HIDE_CHECK_CODES.has(errorCode)) n.hidden = true;
+    } finally {
+      n.running = false;
+      n.ctl = null;
+      if (route.name === 'problem' && route.id === p.id) this.renderNamingCheck();
+    }
+  },
+
+  renderNamingCheck() {
+    const el = document.getElementById('naming-check');
+    if (!el) return;
+    if (!canCheckNaming(this.problem)) { el.hidden = true; return; }
+    el.hidden = false;
+    const n = this.naming;
+    if (n.problemId !== route.id) Object.assign(n, { problemId: route.id, running: false, ctl: null, error: null });
+    const review = Store.namingReview(route.id);
+    const savedCode = this.answerDoc ? this.answerDoc.code : '';
+    const head = `<div class="naming-check-head"><h3>命名チェック</h3>
+      ${n.running
+        ? '<button type="button" class="btn small quiet" data-action="naming-check-stop">中止</button>'
+        : (!n.hidden && savedCode.trim() ? `<button type="button" class="btn small" data-action="naming-check">${review ? 'もう一度チェック' : '名前をチェック'}</button>` : '')}
+    </div>`;
+    let body = '';
+    if (n.running) body = '<p class="small muted">クラス名・メソッド名・変数名を命名ルールと照らし合わせています…（30秒〜1分ほど）</p>';
+    else if (n.error) body = `<p class="small naming-error">${esc(NAMING_CHECK_ERRORS[n.error] || 'チェックが途中で止まりました。「もう一度チェック」を押してください。')}</p>`;
+    if (!review) {
+      if (!body) body = '<p class="small muted">解答を保存すると、付けた名前が命名ルールに合っているかを自動でチェックします。</p>';
+      body += '<div class="row"><button type="button" class="btn small quiet" data-action="open-naming" data-id="tips">命名のコツを見る →</button></div>';
+      el.innerHTML = head + body;
+      return;
+    }
+    const ruleButtons = (ids) => ids.map((id) => `<button type="button" class="chip" data-action="open-naming" data-id="${esc(id)}">${esc(id)}</button>`).join('');
+    const improve = review.items.filter((it) => it.verdict === 'improve');
+    const good = review.items.filter((it) => it.verdict !== 'improve');
+    const stale = savedCode && review.code !== savedCode ? '<p class="small muted">前に保存したコードのチェック結果です。</p>' : '';
+    const lessonState = review.status === 'applied'
+      ? '<span class="pill" data-memo="resolved">命名ルールに反映済み</span>'
+      : '<span class="pill" data-memo="open">命名ルールに未反映</span>';
+    el.innerHTML = head + body + `
+      ${stale}
+      ${review.summary ? `<p>${esc(review.summary)}</p>` : ''}
+      ${improve.length ? `<div class="naming-items">${improve.map((it) => `<div class="naming-item">
+        <div class="naming-rename"><code>${esc(it.name)}</code><span aria-hidden="true">→</span><code class="better">${esc(it.suggestion || '?')}</code></div>
+        <p class="small">${esc(it.reason)}</p>
+        ${it.ruleIds.length ? `<div class="row">${ruleButtons(it.ruleIds)}</div>` : ''}
+      </div>`).join('')}</div>` : '<p class="small naming-ok">直したほうがよい名前はありませんでした。</p>'}
+      ${good.length ? `<div class="small"><span class="muted">よい名前:</span> <span class="naming-good">${good.map((it) => `<code>${esc(it.name)}</code>`).join(' ')}</span></div>` : ''}
+      ${review.lessons.length ? `<div class="naming-lessons"><div class="row"><span class="learned-label">この解答からの学び</span>${lessonState}</div>
+        <ul>${review.lessons.map((l) => `<li>${l.ruleId ? `<button type="button" class="chip" data-action="open-naming" data-id="${esc(l.ruleId)}">${esc(l.ruleId)}</button> ` : '<span class="pill weak">新しいルール</span> '}<strong>${esc(l.title)}</strong>${l.text ? `<br><span class="small">${esc(l.text)}</span>` : ''}</li>`).join('')}</ul>
+        ${review.status === 'open' ? '<p class="small muted">Claude Code で「命名の学びをルールに反映して」と頼むと、命名ルールに追加されます。</p>' : ''}
+      </div>` : ''}
+      <p class="small muted">チェック: ${esc(formatDate(review.checkedAt))}${review.by === 'claude-code' ? '（Claude Code）' : ''}</p>`;
+  },
+
+  renderHistory() {
+    const el = document.getElementById('answer-history');
+    const history = this.answerDoc && this.answerDoc.history ? this.answerDoc.history : [];
+    if (!el) return;
+    if (history.length < 2) { el.innerHTML = ''; return; }
+    el.innerHTML = `<details class="small"><summary class="muted">保存した履歴（${history.length}件）</summary>
+      <div class="stack" style="margin-top:8px">${history.map((h, i) => `<div class="row">
+        <span class="muted">${esc(formatDate(h.savedAt))}</span>
+        <button type="button" class="btn small" data-action="restore-history" data-index="${i}">入力欄に戻す</button></div>`).join('')}</div></details>`;
+  },
+
+  renderResult() {
+    const el = document.getElementById('result-area');
+    const a = Store.attempt(route.id);
+    const disabled = Store.canWrite() ? '' : 'disabled';
+    el.innerHTML = `
+      <div class="row">${statusPill(route.id)}
+        ${a.attemptCount ? `<span class="small muted">記録 ${a.attemptCount}回</span>` : ''}
+        ${a.answerViewed ? '<span class="small muted">解答を見た</span>' : ''}</div>
+      <div class="row">
+        <button type="button" class="btn ok" data-action="mark-correct" aria-pressed="${a.status === 'correct'}" ${disabled}>正解した</button>
+        <button type="button" class="btn bad" data-action="mark-failed" aria-pressed="${a.status === 'failed'}" ${disabled}>解けなかった</button>
+      </div>
+      <p class="small muted">確認方法のとおりに動いたら「正解した」を押します。解答を見る前に押すと「自力で正解」になります。</p>`;
+  },
+
+  renderReveal() {
+    const el = document.getElementById('answer-reveal');
+    const p = this.problem;
+    const a = Store.attempt(p.id);
+    if (!p.answer) { el.innerHTML = ''; return; }
+    if (this.revealed) {
+      el.innerHTML = `<div class="answer-box md">${md(p.answer)}</div>`;
+      enhance(el);
+      return;
+    }
+    if (this.confirming) {
+      el.innerHTML = `<div class="confirm-row"><span>解答を見ると「解答を見た」と記録され、このあと正解しても「自力で正解」にはなりません。</span>
+        <button type="button" class="btn small primary" data-action="reveal-confirm">見る</button>
+        <button type="button" class="btn small" data-action="reveal-cancel">やめる</button></div>`;
+      return;
+    }
+    const recorded = a.status === 'correct' || a.answerViewed;
+    el.innerHTML = `<div class="row"><button type="button" class="btn" data-action="reveal">解答・解説を見る</button>
+      ${recorded ? '' : '<span class="small muted">見ると記録されます</span>'}</div>`;
+  },
+
+  renderMemos() {
+    const el = document.getElementById('problem-memos');
+    const memos = memosForProblem(this.problem);
+    el.innerHTML = memos.length ? `<div class="stack"><h3>この問題のメモ（${memos.length}件）</h3><div class="list">${memos.map(memoCard).join('')}</div></div>` : '';
+  },
+
+  renderResolveOffer() {
+    const el = document.getElementById('resolve-offer');
+    const p = this.problem;
+    const open = isGenerated(p) && Store.attempt(p.id).status === 'correct'
+      ? (p.memo_ids || []).map((id) => Store.state.memos[id]).filter((m) => m && m.status !== 'resolved')
+      : [];
+    el.innerHTML = open.length && Store.canWrite()
+      ? `<div class="resolve-offer"><p>正解しました。元になったメモ（${open.map((m) => esc(m.id)).join('、')}）を解決済みにしますか？</p>
+          <div class="row"><button type="button" class="btn ok small" data-action="resolve-source-memos">解決済みにする</button></div></div>`
+      : '';
+  },
+};
+
+views.memos = {
+  tab: 'memos',
+  filter: 'open',
+  html() {
+    const preset = route.trailheadId || '';
+    const thOptions = TRAILHEAD.map((t) => `<option value="${esc(t.id)}"${t.id === preset ? ' selected' : ''}>Lv${t.level} ${esc(t.title)}</option>`).join('');
+    return `
+      <div class="stack">
+        <h1>わからないことメモ</h1>
+        <p class="muted">問題ページで書いたメモと、ここで書いた自由メモが集まります。Claude Code で「メモから問題を作って」と頼むと、未対応のメモから苦手克服問題が作られます。</p>
+      </div>
+      <section class="panel" aria-labelledby="free-memo-title">
+        <h2 id="free-memo-title">自由メモを書く</h2>
+        <div class="field"><label for="free-memo-text">内容</label>
+          <textarea id="free-memo-text" class="text-input" placeholder="例: 共有ルールとロール階層のどちらで見えているのかがわからない"></textarea></div>
+        <div class="field"><label for="free-memo-skill">トピック</label>
+          <select id="free-memo-skill" class="select"><option value="">選ばない</option>${skillOptions()}</select></div>
+        <div class="field"><label for="free-memo-th">Trailhead（関係するものがあれば）</label>
+          <select id="free-memo-th" class="select"><option value="">なし</option>${thOptions}</select></div>
+        <div class="row"><button type="button" class="btn primary" data-action="add-free-memo" ${Store.canWrite() ? '' : 'disabled'}>メモを残す</button></div>
+      </section>
+      <section class="section">
+        <div class="filters" id="memo-filters" role="group" aria-label="状態で絞り込み"></div>
+        <div id="memo-list"></div>
+      </section>`;
+  },
+  mount() { this.refresh(); },
+  refresh() {
+    document.querySelector('[data-action="add-free-memo"]').disabled = !Store.canWrite();
+    const memos = allMemos();
+    const counts = { all: memos.length };
+    for (const key of Object.keys(MEMO_LABELS)) counts[key] = memos.filter((m) => m.status === key).length;
+    const options = [['open', '未対応'], ['generated', '問題作成済み'], ['resolved', '解決済み'], ['all', 'すべて']];
+    document.getElementById('memo-filters').innerHTML = options.map(([key, label]) =>
+      `<button type="button" data-action="memo-filter" data-value="${key}" aria-pressed="${this.filter === key}">${label} ${counts[key]}</button>`).join('');
+    const shown = this.filter === 'all' ? memos : memos.filter((m) => m.status === this.filter);
+    const empty = Store.state.status === 'loading'
+      ? '読み込み中…'
+      : memos.length ? 'この状態のメモはありません。' : 'まだメモはありません。問題ページの「わからないことをメモ」か、上の欄から書けます。';
+    document.getElementById('memo-list').innerHTML = shown.length
+      ? `<div class="list">${shown.map(memoCard).join('')}</div>`
+      : `<div class="list"><div class="empty">${empty}</div></div>`;
+  },
+};
+
+views.learned = {
+  tab: 'learned',
+  html() {
+    const focus = route.focus || '';
+    const byLevel = LEVELS.map((l) => {
+      const items = LEARNED.filter((q) => {
+        const p = problemById.get(q.problem);
+        return (p ? p.level : q.level) === l.level;
+      });
+      if (!items.length) return '';
+      const problemIds = [...new Set(items.map((q) => q.problem))];
+      const groups = problemIds.map((id) => {
+        const p = problemById.get(id);
+        const list = items.filter((q) => q.problem === id)
+          .sort((a, b) => String(a.point || '').localeCompare(String(b.point || '')) || a.id.localeCompare(b.id));
+        return `<div class="learned-group">
+          <div class="learned-group-head">
+            ${p ? `<button type="button" class="btn quiet small" data-action="open-problem" data-id="${esc(p.id)}"><span class="mono">${esc(p.id)}</span> ${esc(p.title)} →</button>` : `<span class="mono">${esc(id || 'その他')}</span>`}
+          </div>
+          <div class="list">${list.map((q) => learnedCard(q, q.id === focus || LEARNED.length === 1)).join('')}</div>
+        </div>`;
+      }).join('');
+      return `<section class="section"><h2>Lv${l.level} ${esc(l.theme)}</h2>${groups}</section>`;
+    }).join('');
+    return `
+      <div class="stack">
+        <h1>わからなかったこと</h1>
+        <p class="muted">問題を解いていてわからなかったことと、その解説です。レベル → 問題 → 問題の中の場所（①②…）の順に並んでいます。問題ページからも、その問題の解説を開けます。</p>
+        <p class="small muted">新しく聞きたいことは Claude Code で質問すると、ここに解説が追加されます。苦手克服問題を作りたいときは「メモ」に書きます。</p>
+      </div>
+      ${byLevel || '<div class="list"><div class="empty">まだありません。</div></div>'}`;
+  },
+  mount() {
+    if (!route.focus) return;
+    const el = document.getElementById(`learned-${route.focus}`);
+    if (el) requestAnimationFrame(() => el.scrollIntoView({ block: 'start' }));
+  },
+};
+
+views.naming = {
+  tab: 'naming',
+  filter: 'all',
+  html() {
+    return `
+      <div class="stack">
+        <h1>命名ルール</h1>
+        <p class="muted">クラス名・メソッド名・変数名を決めるときのルールです。問題ではクラス名・メソッド名を指定するので、引数名・変数名を自分で決めるときに使います。指定された名前も、このルールで付けています。</p>
+        <p class="small muted">問題ページで解答を保存すると、付けた名前を自動でチェックします。そこで学んだことは、Claude Code に「命名の学びをルールに反映して」と頼むと、ここに「解答から学んだ」ルールとして追加されます。</p>
+      </div>
+      ${namingTipsPanel()}
+      <section class="section" id="naming-pending"></section>
+      <section class="section">
+        <div class="filters" id="naming-filters" role="group" aria-label="出どころで絞り込み"></div>
+        <div id="naming-list" class="stack"></div>
+      </section>`;
+  },
+  mount() {
+    this.draw();
+    if (!route.focus) return;
+    const el = document.getElementById(`naming-${route.focus}`);
+    if (el) requestAnimationFrame(() => el.scrollIntoView({ block: 'start' }));
+  },
+  // ルールの一覧は保存データを使わないので描き直さない（開いたカードを閉じないため）。未反映の学びだけ描き直す
+  refresh() { this.drawPending(); },
+  drawPending() {
+    const el = document.getElementById('naming-pending');
+    if (!el) return;
+    const reviews = Object.values(Store.state.namingReviews || {})
+      .filter((r) => r.status === 'open' && (r.lessons || []).length)
+      .sort((a, b) => String(b.checkedAt).localeCompare(String(a.checkedAt)));
+    if (!reviews.length) { el.innerHTML = ''; el.hidden = true; return; }
+    el.hidden = false;
+    const count = reviews.reduce((sum, r) => sum + r.lessons.length, 0);
+    el.innerHTML = `<h2>まだルールに反映していない学び <span class="pill" data-memo="open">${count}</span></h2>
+      <p class="small muted">Claude Code で「命名の学びをルールに反映して」と頼むと、下の学びが命名ルールに追加され、ここから消えます。</p>
+      <div class="list">${reviews.map((r) => {
+        const p = problemById.get(r.problemId);
+        return `<div class="memo">
+          <div class="memo-head">${p ? `<button type="button" class="btn quiet small" data-action="open-problem" data-id="${esc(p.id)}"><span class="mono">${esc(p.id)}</span> ${esc(p.title)} →</button>` : esc(r.problemId)}<span>${esc(formatDate(r.checkedAt))}</span></div>
+          <ul class="naming-pending-list">${r.lessons.map((l) => `<li>${l.ruleId ? `<button type="button" class="chip" data-action="open-naming" data-id="${esc(l.ruleId)}">${esc(l.ruleId)}</button> ` : '<span class="pill weak">新しいルール</span> '}<strong>${esc(l.title)}</strong>${l.text ? `<br><span class="small">${esc(l.text)}</span>` : ''}</li>`).join('')}</ul>
+        </div>`;
+      }).join('')}</div>`;
+  },
+  draw() {
+    this.drawPending();
+    const focus = route.focus || '';
+    if (focus && this.filter !== 'all') {
+      const r = NAMING.find((x) => x.id === focus);
+      if (r && fromAnswers(r) !== (this.filter === 'review')) this.filter = 'all';
+    }
+    const counts = { all: NAMING.length, review: NAMING.filter(fromAnswers).length };
+    counts.basic = counts.all - counts.review;
+    const options = [['all', 'ルールすべて'], ['review', '解答から学んだ'], ['basic', 'まだ学んでいない基本']];
+    document.getElementById('naming-filters').innerHTML = options.map(([key, label]) =>
+      `<button type="button" data-action="naming-filter" data-value="${key}" aria-pressed="${this.filter === key}">${label} ${counts[key]}</button>`).join('');
+    const shown = NAMING.filter((r) => this.filter === 'all' || (this.filter === 'review') === fromAnswers(r));
+    const groups = NAMING_TARGETS.map(([key, label]) => {
+      const list = shown.filter((r) => r.target === key);
+      if (!list.length) return '';
+      return `<div class="stack"><h2>${esc(label)}</h2><div class="list">${list.map((r) => namingCard(r, r.id === focus)).join('')}</div></div>`;
+    }).join('');
+    const empty = this.filter === 'review'
+      ? 'まだありません。解答を保存して名前をチェックし、学びを反映すると、ここに出ます。'
+      : 'まだありません。';
+    const list = document.getElementById('naming-list');
+    list.innerHTML = groups || `<div class="list"><div class="empty">${empty}</div></div>`;
+    enhance(list);
+  },
+};
+
+views.skills = {
+  tab: 'skills',
+  html() {
+    const groups = [...new Set(SKILLS.map((s) => s.group))];
+    const memos = openMemos();
+    const body = groups.map((g) => {
+      const rows = SKILLS.filter((s) => s.group === g).map((s) => {
+        const problems = PROBLEMS.filter((p) => p.skills.includes(s.id));
+        const statuses = problems.map((p) => Store.attempt(p.id).status);
+        const correct = statuses.filter((st) => st === 'correct').length;
+        const memoCount = memos.filter((m) => (m.skills || []).includes(s.id)).length;
+        let state = 'none';
+        if (memoCount || statuses.some((st) => st === 'failed' || st === 'viewed')) state = 'weak';
+        else if (correct) state = 'good';
+        else if (statuses.some((st) => st === 'trying')) state = 'trying';
+        return `<div class="skill-row">
+          <div class="skill-name row"><span class="skill-state" data-state="${state}"></span>
+            <span class="mono small">${esc(s.id)}</span><span>${esc(s.name)}</span><span class="pill">${esc(s.requirement)}</span></div>
+          <div class="skill-counts"><span>正解 ${correct}/${problems.length}</span>${memoCount ? `<span class="pill" data-memo="open">メモ ${memoCount}</span>` : ''}</div>
+          ${problems.length ? `<div class="skill-problems">${problems.map((p) => {
+            const st = Store.attempt(p.id).status;
+            return `<button type="button" class="pill" data-status="${esc(st)}" data-action="open-problem" data-id="${esc(p.id)}">${esc(p.id)}</button>`;
+          }).join('')}</div>` : ''}
+        </div>`;
+      }).join('');
+      return `<section class="section"><h2>${esc(g)}</h2><div class="list">${rows}</div></section>`;
+    }).join('');
+    return `
+      <div class="stack">
+        <h1>スキルマップ</h1>
+        <p class="muted">習得したい標準機能ごとに、問題の正解数と未対応のメモの数を出しています。つまずいているトピックから復習しましょう。</p>
+        <div class="legend">
+          <span><span class="skill-state" data-state="none"></span>未着手</span>
+          <span><span class="skill-state" data-state="trying"></span>挑戦中</span>
+          <span><span class="skill-state" data-state="weak"></span>つまずきあり</span>
+          <span><span class="skill-state" data-state="good"></span>正解あり</span>
+        </div>
+      </div>
+      ${body}`;
+  },
+};
+
+views.trailhead = {
+  tab: 'trailhead',
+  html() {
+    const targets = TRAILHEAD.filter((t) => t.role === 'test' || t.role === 'graduation');
+    const done = targets.filter((t) => Store.trailheadStatus(t.id) === '完了').length;
+    const sections = LEVELS.map((l) => {
+      const items = TRAILHEAD.filter((t) => t.level === l.level);
+      if (!items.length) return '';
+      return `<section class="section"><h2>Lv${l.level} ${esc(l.theme)}</h2><div class="list">${items.map(trailheadItem).join('')}</div></section>`;
+    }).join('');
+    return `
+      <div class="stack">
+        <h1>Trailhead</h1>
+        <p class="muted">各レベルの問題で練習したあと、本物の組織と自動採点で確かめます。チャレンジには、この問題集とは別の新しい Playground を使いましょう。</p>
+        <p class="small">実地テストと卒業課題: 完了 ${done} / ${targets.length}</p>
+      </div>
+      ${sections}`;
+  },
+};
+
+// ---------- デベロッパー過去問（外部サイトへのリンクと、やった・やってないの記録） ----------
+const DEV_TOTAL = 215;
+const DEV_GROUP = 25;
+const devUrl = (no) => `https://tysonblog-whitelabel.com/salesforce-dev-practice${no}`;
+const devNumbers = () => Array.from({ length: DEV_TOTAL }, (_, i) => i + 1);
+
+views.developer = {
+  tab: 'developer',
+  filter: 'all',
+  openGroups: null,
+  html() {
+    return `
+      <div class="stack">
+        <h1>デベロッパー過去問</h1>
+        <p class="muted">Salesforce 認定 Platform デベロッパーの練習問題（TysonBlog）へのリンクです。解いたらチェックを入れます。リンクは新しいタブで開きます。</p>
+      </div>
+      <section class="hero" id="dev-summary"></section>
+      <section class="section">
+        <div class="filters" id="dev-filters" role="group" aria-label="状態で絞り込み"></div>
+        <div id="dev-list" class="list"></div>
+      </section>`;
+  },
+  mount() { this.refresh(); },
+  refresh() {
+    const summary = document.getElementById('dev-summary');
+    if (!summary) return;
+    const nums = devNumbers();
+    const doneCount = nums.filter((n) => Store.devDone(n)).length;
+    const percent = Math.round((doneCount / DEV_TOTAL) * 100);
+    const next = nums.find((n) => !Store.devDone(n));
+    summary.innerHTML = `
+      <div class="progress-line">
+        <div class="bar"><span style="width:${percent}%"></span></div>
+        <span class="progress-count">${doneCount}<span> / ${DEV_TOTAL}</span></span>
+      </div>
+      ${next ? `<a class="next-card" href="${esc(devUrl(next))}" target="_blank" rel="noopener" style="text-decoration:none">
+        <span class="eyebrow">次にやる問題</span><strong>第${next}問</strong>
+        <span class="small muted">開いて解いたら、下の一覧でチェックを入れます</span>
+        <span class="go" aria-hidden="true">→</span></a>`
+        : '<div class="next-card" style="cursor:default"><strong>215問すべて完了しました</strong></div>'}
+      ${Store.canWrite() ? '' : '<p class="small muted">この画面では記録を保存できません。</p>'}`;
+
+    const counts = { all: DEV_TOTAL, todo: DEV_TOTAL - doneCount, done: doneCount };
+    const options = [['all', 'すべて'], ['todo', 'やってない'], ['done', 'やった']];
+    document.getElementById('dev-filters').innerHTML = options.map(([key, label]) =>
+      `<button type="button" data-action="dev-filter" data-value="${key}" aria-pressed="${this.filter === key}">${label} ${counts[key]}</button>`).join('');
+
+    // 開いているグループを覚えておく（チェックしても閉じないように）
+    const list = document.getElementById('dev-list');
+    if (this.openGroups === null) {
+      const start = next ? Math.floor((next - 1) / DEV_GROUP) : 0;
+      this.openGroups = new Set([start]);
+    } else {
+      list.querySelectorAll('details.dev-group').forEach((d) => {
+        const g = Number(d.dataset.group);
+        if (d.open) this.openGroups.add(g); else this.openGroups.delete(g);
+      });
+    }
+    const disabled = Store.canWrite() ? '' : 'disabled';
+    const groups = [];
+    for (let g = 0; g * DEV_GROUP < DEV_TOTAL; g++) {
+      const from = g * DEV_GROUP + 1;
+      const to = Math.min(DEV_TOTAL, from + DEV_GROUP - 1);
+      const inGroup = nums.slice(from - 1, to);
+      const groupDone = inGroup.filter((n) => Store.devDone(n)).length;
+      const shown = inGroup.filter((n) => this.filter === 'all' || (this.filter === 'done') === !!Store.devDone(n));
+      if (!shown.length) continue;
+      const rows = shown.map((n) => {
+        const d = Store.devDone(n);
+        return `<div class="dev-row${d ? ' done' : ''}">
+          <input type="checkbox" data-action="dev-toggle" data-no="${n}" aria-label="第${n}問をやった" ${d ? 'checked' : ''} ${disabled}>
+          <a href="${esc(devUrl(n))}" target="_blank" rel="noopener">第${n}問</a>
+          ${d && d.doneAt ? `<span class="dev-date">${esc(formatDate(d.doneAt, false))}</span>` : ''}
+        </div>`;
+      }).join('');
+      const open = this.filter !== 'all' || this.openGroups.has(g);
+      groups.push(`<details class="dev-group" data-group="${g}"${open ? ' open' : ''}>
+        <summary><span>第${from}〜${to}問</span><span class="pill${groupDone === inGroup.length ? '" data-status="correct' : ''}">${groupDone} / ${inGroup.length}</span></summary>
+        <div>${rows}</div>
+      </details>`);
+    }
+    list.innerHTML = groups.join('') || '<div class="empty">この状態の問題はありません。</div>';
+  },
+};
+
+// ---------- メモ用紙（ドラッグで動かせる付箋。問題ごとに中身を分けて保存） ----------
+const Scratch = (() => {
+  const el = document.getElementById('scratch');
+  const fab = document.getElementById('scratch-fab');
+  const bar = document.getElementById('scratch-bar');
+  const text = document.getElementById('scratch-text');
+  const title = document.getElementById('scratch-title');
+  const state = document.getElementById('scratch-state');
+  const MARGIN = 8;
+  let key = 'general';
+  let timer = null;
+  let dirty = false;
+  let loadToken = 0;
+
+  const readJson = (k, fallback) => { try { return JSON.parse(storage('get', k)) || fallback; } catch (e) { return fallback; } };
+  const box = () => readJson('scratch:box', null);
+  const saveBox = () => storage('set', 'scratch:box', JSON.stringify({
+    x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.classList.contains('collapsed') ? (box() || {}).h : el.offsetHeight,
+  }));
+
+  function viewport() {
+    const vv = window.visualViewport;
+    return vv ? { left: vv.offsetLeft, top: vv.offsetTop, width: vv.width, height: vv.height } : { left: 0, top: 0, width: innerWidth, height: innerHeight };
+  }
+
+  // 画面からはみ出さないように位置と大きさを直す（キーボードが出たときも）
+  function place(x, y, w, h) {
+    const v = viewport();
+    w = Math.max(180, Math.min(w, v.width - MARGIN * 2));
+    h = Math.max(120, Math.min(h, v.height - MARGIN * 2));
+    el.style.width = `${w}px`;
+    if (!el.classList.contains('collapsed')) el.style.height = `${h}px`;
+    const realH = el.classList.contains('collapsed') ? 44 : h;
+    x = Math.min(Math.max(x, v.left + MARGIN), v.left + v.width - w - MARGIN);
+    y = Math.min(Math.max(y, v.top + MARGIN), v.top + v.height - realH - MARGIN);
+    el.style.left = `${x}px`;
+    el.style.top = `${y}px`;
+  }
+
+  function defaultBox() {
+    const v = viewport();
+    const w = Math.min(360, v.width - 32);
+    const h = Math.min(260, Math.round(v.height * 0.4));
+    const bottomGap = innerWidth >= 900 ? 28 : 64 + 16;
+    return { x: v.width - w - 16, y: v.height - h - bottomGap, w, h };
+  }
+
+  function keyFor(r) { return r.name === 'problem' ? r.id : 'general'; }
+
+  function setState(message) { state.textContent = message; }
+
+  function flush() {
+    clearTimeout(timer);
+    if (!dirty) return;
+    dirty = false;
+    const k = key;
+    const value = text.value;
+    storage('set', `scratch:${k}`, JSON.stringify({ text: value, updatedAt: new Date().toISOString() }));
+    if (!Store.canWrite()) { setState('この端末に保存'); return; }
+    Store.saveScratch(k, value).then(() => { if (k === key && !dirty) setState('保存済み'); }).catch(() => setState('この端末にだけ保存'));
+  }
+
+  async function load() {
+    const token = ++loadToken;
+    const k = key;
+    const local = readJson(`scratch:${k}`, null);
+    text.value = local ? local.text : '';
+    setState('');
+    if (!Store.canWrite()) return;
+    try {
+      const remote = await Store.loadScratch(k);
+      if (token !== loadToken || dirty || !remote) return;
+      if (!local || (remote.updatedAt || '') > (local.updatedAt || '')) {
+        text.value = remote.text || '';
+        storage('set', `scratch:${k}`, JSON.stringify(remote));
+      }
+    } catch (e) { /* 読めなければこの端末の分を使う */ }
+  }
+
+  function onRoute(r) {
+    const next = keyFor(r);
+    if (next === key && title.dataset.ready) return;
+    flush();
+    key = next;
+    title.dataset.ready = '1';
+    title.textContent = key === 'general' ? 'メモ用紙' : `${key} のメモ`;
+    if (!el.hidden) load();
+  }
+
+  function open() {
+    el.hidden = false;
+    fab.setAttribute('aria-expanded', 'true');
+    const b = box() || defaultBox();
+    place(b.x, b.y, b.w, b.h);
+    load();
+    storage('set', 'scratch:open', '1');
+  }
+
+  function close() {
+    flush();
+    el.hidden = true;
+    fab.setAttribute('aria-expanded', 'false');
+    storage('remove', 'scratch:open');
+    fab.focus();
+  }
+
+  // ドラッグ（つまみ部分）と大きさ変更（右下の角）。マウスでも指でも動く
+  function track(event, onMove) {
+    if (event.button > 0) return;
+    event.preventDefault();
+    const start = { px: event.clientX, py: event.clientY, x: el.offsetLeft, y: el.offsetTop, w: el.offsetWidth, h: el.offsetHeight };
+    el.classList.add('dragging');
+    const move = (e) => onMove(e.clientX - start.px, e.clientY - start.py, start);
+    const up = () => {
+      el.classList.remove('dragging');
+      removeEventListener('pointermove', move);
+      removeEventListener('pointerup', up);
+      removeEventListener('pointercancel', up);
+      saveBox();
+    };
+    addEventListener('pointermove', move);
+    addEventListener('pointerup', up);
+    addEventListener('pointercancel', up);
+  }
+
+  bar.addEventListener('pointerdown', (event) => {
+    if (event.target.closest('button')) return;
+    track(event, (dx, dy, s) => place(s.x + dx, s.y + dy, s.w, s.h));
+  });
+  // 角と辺のつまみ。左側をつかんだときは右端を動かさずに幅を変える
+  el.querySelectorAll('[data-edge]').forEach((handle) => {
+    const edge = handle.dataset.edge;
+    handle.addEventListener('pointerdown', (event) => {
+      track(event, (dx, dy, s) => {
+        let { x, w, h } = s;
+        if (edge.includes('e')) w = s.w + dx;
+        if (edge.includes('w')) { w = Math.max(180, s.w - dx); x = s.x + s.w - w; }
+        if (edge.includes('s')) h = s.h + dy;
+        place(x, s.y, w, h);
+      });
+    });
+  });
+  document.getElementById('scratch-min').addEventListener('click', () => {
+    const collapsed = el.classList.toggle('collapsed');
+    const b = box() || defaultBox();
+    if (!collapsed) el.style.height = `${b.h}px`;
+    place(el.offsetLeft, el.offsetTop, el.offsetWidth, b.h);
+    storage(collapsed ? 'set' : 'remove', 'scratch:collapsed', '1');
+  });
+  document.getElementById('scratch-close').addEventListener('click', close);
+  fab.addEventListener('click', open);
+
+  text.addEventListener('input', () => {
+    dirty = true;
+    setState('入力中…');
+    clearTimeout(timer);
+    timer = setTimeout(flush, 800);
+  });
+  text.addEventListener('keydown', (event) => {
+    if (event.key !== 'Tab' || event.shiftKey) return;
+    event.preventDefault();
+    const { selectionStart: s, selectionEnd: e, value } = text;
+    text.value = value.slice(0, s) + '    ' + value.slice(e);
+    text.selectionStart = text.selectionEnd = s + 4;
+    text.dispatchEvent(new Event('input'));
+  });
+  text.addEventListener('blur', flush);
+  addEventListener('pagehide', flush);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flush(); });
+
+  const refit = () => { if (!el.hidden) place(el.offsetLeft, el.offsetTop, el.offsetWidth, el.offsetHeight); };
+  addEventListener('resize', refit);
+  if (window.visualViewport) {
+    visualViewport.addEventListener('resize', refit);
+    visualViewport.addEventListener('scroll', refit);
+  }
+
+  if (storage('get', 'scratch:collapsed')) el.classList.add('collapsed');
+
+  return {
+    onRoute,
+    restore() { if (storage('get', 'scratch:open')) open(); },
+  };
+})();
+
+// ---------- 画面の切り替え ----------
+function routeFromHash() {
+  const token = decodeURIComponent(location.hash.replace(/^#/, ''));
+  if (problemById.has(token)) return { name: 'problem', id: token };
+  if (LEARNED.some((q) => q.id === token)) return { name: 'learned', focus: token };
+  if (NAMING.some((r) => r.id === token)) return { name: 'naming', focus: token };
+  const lv = token.match(/^lv(\d+)$/i);
+  if (lv && levelOf(Number(lv[1]))) return { name: 'level', level: Number(lv[1]) };
+  if (views[token] && token !== 'problem' && token !== 'level') return { name: token };
+  return { name: 'home' };
+}
+
+function render() {
+  view = views[route.name];
+  Scratch.onRoute(route);
+  main.innerHTML = view.html();
+  enhance(main);
+  if (view.mount) view.mount();
+  document.querySelectorAll('[data-nav].tab').forEach((tab) => {
+    if (tab.dataset.nav === view.tab) tab.setAttribute('aria-current', 'page');
+    else tab.removeAttribute('aria-current');
+  });
+}
+
+function go(next) {
+  route = next;
+  render();
+  window.scrollTo(0, 0);
+}
+
+function refreshChrome() {
+  const notice = document.getElementById('store-notice');
+  const s = Store.state;
+  let message = '';
+  if (s.status === 'unavailable') message = '保存機能を使えない表示です。問題は読めますが、解答・結果・メモは保存されません。claude.ai にログインして開くと保存できます。';
+  else if (s.error) message = 'データの読み込みが止まりました。ページを開き直してください。';
+  else if (s.stale) message = 'データの読み込みに時間がかかっています。表示が古い可能性があります。';
+  notice.textContent = message;
+  notice.hidden = !message;
+  const badge = document.getElementById('memo-badge');
+  const count = openMemos().length;
+  badge.textContent = count;
+  badge.hidden = count === 0;
+}
+
+function onStoreChange() {
+  refreshChrome();
+  if (view && view.refresh) view.refresh();
+  else render();
+}
+
+// ---------- 操作 ----------
+const actions = {
+  'open-problem': (el) => go({ name: 'problem', id: el.dataset.id }),
+  'open-learned': (el) => go({ name: 'learned', focus: el.dataset.id }),
+  'open-naming': (el) => go({ name: 'naming', focus: el.dataset.id }),
+  'naming-check': () => {
+    const v = views.problem;
+    v.checkNaming(v.answerDoc ? v.answerDoc.code : '');
+  },
+  'naming-check-stop': () => {
+    const n = views.problem.naming;
+    if (n.ctl) n.ctl.abort();
+  },
+  'naming-filter': (el) => {
+    views.naming.filter = el.dataset.value;
+    views.naming.draw();
+  },
+  'open-level': (el) => go({ name: 'level', level: Number(el.dataset.level) }),
+
+  'copy-code': (el) => {
+    const code = el.parentElement.querySelector('code');
+    const done = (label) => { el.textContent = label; setTimeout(() => { el.textContent = 'コピー'; }, 1600); };
+    const selectFallback = () => {
+      const range = document.createRange();
+      range.selectNodeContents(code);
+      const selection = window.getSelection();
+      selection.removeAllRanges();
+      selection.addRange(range);
+      done('選択しました');
+    };
+    try {
+      navigator.clipboard.writeText(code.textContent).then(() => done('コピーしました'), selectFallback);
+    } catch (e) {
+      selectFallback();
+    }
+  },
+
+  'th-status': async (el) => {
+    try {
+      await Store.setTrailheadStatus(el.dataset.id, el.dataset.value);
+    } catch (e) {
+      toast(failMessage(e));
+    }
+  },
+
+  'memo-for-th': (el) => go({ name: 'memos', trailheadId: el.dataset.id }),
+
+  'dev-filter': (el) => {
+    views.developer.filter = el.dataset.value;
+    views.developer.refresh();
+  },
+  'dev-toggle': async (el) => {
+    const no = Number(el.dataset.no);
+    const checked = el.checked;
+    try {
+      await Store.setDevDone(no, checked);
+    } catch (e) {
+      el.checked = !checked;
+      toast(failMessage(e));
+    }
+  },
+
+  'save-answer': async (el) => {
+    const v = views.problem;
+    const code = document.getElementById('answer-code').value;
+    el.disabled = true;
+    try {
+      v.answerDoc = await Store.saveAnswer(route.id, code, v.answerDoc);
+      v.dirty = false;
+      v.draftRestored = false;
+      storage('remove', `draft:${route.id}`);
+      v.updateSaveState();
+      v.renderHistory();
+      toast('保存しました');
+      const review = Store.namingReview(route.id);
+      if (code.trim() && canCheckNaming(v.problem) && (!review || review.code !== code)) v.checkNaming(code);
+      else v.renderNamingCheck();
+    } catch (e) {
+      toast(failMessage(e));
+    } finally {
+      el.disabled = !Store.canWrite();
+    }
+  },
+
+  'restore-history': (el) => {
+    const v = views.problem;
+    const entry = v.answerDoc.history[Number(el.dataset.index)];
+    const textarea = document.getElementById('answer-code');
+    textarea.value = entry.code;
+    textarea.dispatchEvent(new Event('input'));
+    textarea.focus();
+  },
+
+  'mark-correct': async () => {
+    try { await Store.markResult(route.id, true); toast('正解として記録しました'); } catch (e) { toast(failMessage(e)); }
+  },
+  'mark-failed': async () => {
+    try { await Store.markResult(route.id, false); toast('記録しました。解答・解説で確認しましょう'); } catch (e) { toast(failMessage(e)); }
+  },
+
+  reveal: () => {
+    const v = views.problem;
+    const a = Store.attempt(route.id);
+    if (a.status === 'correct' || a.answerViewed || !Store.canWrite()) v.revealed = true;
+    else v.confirming = true;
+    v.renderReveal();
+  },
+  'reveal-confirm': async () => {
+    const v = views.problem;
+    v.revealed = true;
+    v.confirming = false;
+    v.renderReveal();
+    try { await Store.markAnswerViewed(route.id); } catch (e) { toast(failMessage(e)); }
+  },
+  'reveal-cancel': () => {
+    views.problem.confirming = false;
+    views.problem.renderReveal();
+  },
+
+  'add-memo': async (el) => {
+    const p = problemById.get(route.id);
+    const textarea = document.getElementById('memo-text');
+    const text = textarea.value.trim();
+    if (!text) { toast('メモの内容を書いてください'); textarea.focus(); return; }
+    const selected = document.getElementById('memo-skill').value;
+    const skills = selected === '__all__' ? p.skills : selected ? [selected] : [];
+    el.disabled = true;
+    try {
+      await Store.addMemo({ kind: 'problem', problemId: p.id, skills, text });
+      textarea.value = '';
+      toast('メモを残しました');
+    } catch (e) {
+      toast(failMessage(e));
+    } finally {
+      el.disabled = !Store.canWrite();
+    }
+  },
+
+  'add-free-memo': async (el) => {
+    const textarea = document.getElementById('free-memo-text');
+    const text = textarea.value.trim();
+    if (!text) { toast('メモの内容を書いてください'); textarea.focus(); return; }
+    const skill = document.getElementById('free-memo-skill').value;
+    const trailheadId = document.getElementById('free-memo-th').value || null;
+    el.disabled = true;
+    try {
+      await Store.addMemo({ kind: trailheadId ? 'trailhead' : 'free', trailheadId, skills: skill ? [skill] : [], text });
+      textarea.value = '';
+      views.memos.filter = 'open';
+      views.memos.refresh();
+      toast('メモを残しました');
+    } catch (e) {
+      toast(failMessage(e));
+    } finally {
+      el.disabled = !Store.canWrite();
+    }
+  },
+
+  'memo-filter': (el) => {
+    views.memos.filter = el.dataset.value;
+    views.memos.refresh();
+  },
+  'memo-resolve': async (el) => {
+    try { await Store.updateMemo(el.dataset.id, { status: 'resolved', resolvedAt: new Date().toISOString() }); } catch (e) { toast(failMessage(e)); }
+  },
+  'memo-reopen': async (el) => {
+    const memo = Store.state.memos[el.dataset.id];
+    const status = memo && memo.generatedProblemIds && memo.generatedProblemIds.length ? 'generated' : 'open';
+    try { await Store.updateMemo(el.dataset.id, { status, resolvedAt: null }); } catch (e) { toast(failMessage(e)); }
+  },
+  'memo-delete': async (el) => {
+    if (el.dataset.confirm !== '1') {
+      el.dataset.confirm = '1';
+      el.textContent = 'もう一度押すと削除';
+      setTimeout(() => { el.dataset.confirm = ''; el.textContent = '削除'; }, 4000);
+      return;
+    }
+    try { await Store.deleteMemo(el.dataset.id); toast('削除しました'); } catch (e) { toast(failMessage(e)); }
+  },
+  'resolve-source-memos': async () => {
+    const p = problemById.get(route.id);
+    try {
+      for (const id of p.memo_ids) {
+        const memo = Store.state.memos[id];
+        if (memo && memo.status !== 'resolved') await Store.updateMemo(id, { status: 'resolved', resolvedAt: new Date().toISOString() });
+      }
+      toast('メモを解決済みにしました');
+    } catch (e) {
+      toast(failMessage(e));
+    }
+  },
+
+  export: async (el) => {
+    el.disabled = true;
+    try {
+      const data = await Store.exportAll();
+      const downloads = window.claude && window.claude.use ? await window.claude.use('downloads') : null;
+      if (!downloads) { toast('この画面では書き出せません'); return; }
+      const date = new Date().toISOString().slice(0, 10);
+      await downloads.save({ filename: `hyojun-renshu-backup-${date}.json`, data: JSON.stringify(data, null, 2) });
+      toast('書き出しました');
+    } catch (e) {
+      if (!e || e.code !== 'declined') toast('書き出せませんでした');
+    } finally {
+      el.disabled = false;
+    }
+  },
+};
+
+document.addEventListener('click', (event) => {
+  const nav = event.target.closest('[data-nav]');
+  if (nav) { go({ name: nav.dataset.nav }); return; }
+  const target = event.target.closest('[data-action]');
+  if (target && actions[target.dataset.action]) actions[target.dataset.action](target);
+});
+
+route = routeFromHash();
+render();
+refreshChrome();
+Store.subscribe(onStoreChange);
+Store.init().then(() => Scratch.restore());
+</script>
+
+</body>
+</html>
+
+</body></html>
