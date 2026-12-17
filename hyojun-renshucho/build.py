@@ -20,8 +20,10 @@ sys.path.insert(0, str(HERE))
 
 from content_levels import LEVELS, SKILLS, TRAILHEAD  # noqa: E402
 import content_problems_lv1  # noqa: E402
+import content_problems_lv5  # noqa: E402
+import content_problems_lv6  # noqa: E402
 
-PROBLEM_MODULES = [content_problems_lv1]
+PROBLEM_MODULES = [content_problems_lv1, content_problems_lv5, content_problems_lv6]
 PROBLEMS_PER_LEVEL = 6
 GOALS_MIN, GOALS_MAX = 3, 5
 
