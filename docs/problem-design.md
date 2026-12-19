@@ -64,4 +64,8 @@ Apex 練習帳の問題を作る・作り直すときは、この手順とルー
 - Lv1・Lv2：2026-12-05 に作り直し済み
 - Lv3・Lv4：2026-12-13 に作成（L3-11〜16・L4-11〜16）。Lv4 は Lv1・Lv3 で作ったクラス・トリガーのテストを書く形なので、Lv3 の要件を変えたら Lv4 も合わせて直す
 - Lv5・Lv6：2026-12-17 に作成（L5-00〜L5-16・L6-11〜16）。Lv5 は Apex を使わない静的な LWC（親子・@api・CustomEvent）、Lv6 は `CaseSearchController`・`AccountCaseController` と LWC。L6-15・L6-16 は L3-13 の `CaseTrigger` を使うので、L3-13 の要件を変えたら合わせて直す
-- Lv7〜Lv9：未作り直し（`planned` に9〜16問の予定が並んでいる古い形）。作るときに、この手順で作り直す
+- Lv7〜Lv9：2026-12-19 に作成（L7-11〜16・L8-11〜16・L9-00〜L9-16）。これで全レベルがこの手順の形になった
+  - Lv7 は郵便番号 API（zipcloud）を通しの題材にする。L7-12 の `PostalCodeService` と L7-13 の `PostalCodeMock` を L7-14・L7-16 で使い回す。L7-14 で `AccountTrigger` に after insert と Queueable を足す（「11件以上は夜間バッチに任せる」が L7-16 のテストの前提）
+  - Lv8 は L3-13 の `CaseTrigger` に before insert（L8-13）を足す。L8-15 のフローはケースの作成で動く
+  - Lv9 はチケットの形。テストメソッドの名前は「使う名前」の表ではなく「テスト」の節で指定する（表には本番のコードのメソッドだけを書く）。L9-12 の `OpportunityRenewalService`（L3-16 の `OpportunityTrigger` から呼ぶ）を L9-16 が前提にする。L9-13 で `AccountTrigger` に before insert・before update を足す
+  - 前のレベルのトリガーを変える問題があるので、Lv3〜Lv6 の要件を変えるときは、Lv7〜Lv9 の確認コード・テストも合わせて見直す
